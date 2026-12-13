@@ -147,6 +147,28 @@ def _video_scelto(episodio: dict) -> object:
     return video[0].get("id") if video and video[0].get("id") else None
 
 
+def _quanti_episodi(record: dict) -> int:
+    """Quanti episodi ci sono, che non e' quanti ne sono previsti.
+
+    ``total_episodes`` e' il totale **annunciato** della serie, e finche' va in onda il
+    portale lo tiene a zero perche' non lo sa ancora. Letto da solo diceva «0 ep» su
+    ogni anime in corso -- misurato su One Piece, che di episodi ne ha 1180 -- e la
+    scheda in corso e' proprio quella che si va a cercare.
+
+    Il ripiego e' ``next_episode_number``, il numero della prossima puntata attesa:
+    quelle uscite sono una di meno (One Piece: 1181 atteso, 1180 disponibili). Sulle
+    serie concluse il portale non lo manda affatto, quindi non c'e' da sceglierlo.
+    """
+    for chiave, scarto in (("total_episodes", 0), ("next_episode_number", 1)):
+        try:
+            quanti = int(record.get(chiave) or 0) - scarto
+        except (TypeError, ValueError):
+            continue
+        if quanti > 0:
+            return quanti
+    return 0
+
+
 def _tradotti(valori: list[str], tabella: dict[str, str]) -> list[str] | None:
     """I valori tradotti, o ``None`` se anche uno solo non ha corrispondenza."""
     fuori = [tabella.get(str(v)) for v in valori]
@@ -397,7 +419,7 @@ class AnimeUnitySource(AnimeSource):
             "poster": _locandina(record),
             "type": record.get("type") or "",
             "dubbed": _doppiato(record),
-            "episodes_count": int(record.get("total_episodes") or 0),
+            "episodes_count": _quanti_episodi(record),
             "year": str(record.get("year") or ""),
             "score": str(record.get("score") or ""),
             "plot": record.get("plot") or "",
