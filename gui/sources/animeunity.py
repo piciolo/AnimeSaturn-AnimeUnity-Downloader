@@ -67,8 +67,14 @@ _SEASON_MAP = {
 #: ordine di titolo, ma insieme a un termine di ricerca ordina per pertinenza.
 _ORDER_MAP = {"standard": "", "ongoing": "members", "newest": "latest"}
 
-#: Il doppiaggio chiesto dall'app, nella lingua che il portale sa filtrare.
-_DUB_LANG = {"1": LANG_ITA, "0": LANG_JPN}
+#: Il doppiaggio chiesto dall'app, nella lingua che il portale sa filtrare -- e una sola
+#: delle due si puo' chiedere cosi'. ``language=ita`` vincola davvero: su «naruto» porta
+#: 14 record invece di 23. ``language=jpn`` no, perche' quasi ogni anime ha una traccia
+#: giapponese: stessi 23. In cambio escluderebbe i 176 donghua che hanno la sola traccia
+#: cinese -- misurato: «4 Cut Hero» sparisce chiedendo ``jpn`` -- e quelli non sono
+#: doppiati, cioe' sono esattamente cio' che «solo sottotitolati» vuole vedere. Quindi
+#: per i sottotitolati non si chiede niente al portale e si filtra qui sotto.
+_DUB_LANG = {"1": LANG_ITA}
 # Genere di AnimeSaturn (id) -> nome usato da AnimeUnity. Le voci assenti sono
 # volute: per quei generi il portale non ha un equivalente verificato.
 _GENRE_MAP = {
@@ -138,6 +144,11 @@ def _video_scelto(episodio: dict) -> object:
     viene prima del cinese -- quindi si sceglie leggendo la lingua, mai prendendo la
     prima. Senza italiano si tiene la prima disponibile: meglio l'episodio in lingua
     originale che nessun episodio.
+
+    L'italiano per primo si regge su ``_record_passa``: con «solo sottotitolati» le
+    schede doppiate non arrivano fin qui, quindi preferire l'italiano non puo' servire
+    un doppiaggio a chi ha chiesto i sottotitoli. Se un giorno quel filtro tornasse a
+    lasciar passare le doppiate, questa riga diventerebbe una bugia.
     """
     video = [v for v in (episodio.get("videos") or []) if isinstance(v, dict)]
     for lingua in (LANG_ITA, LANG_JPN):
@@ -187,8 +198,15 @@ def _record_passa(
     # anche nella richiesta -- ``language=ita`` o ``jpn`` -- ma qui si ricontrolla,
     # perche' chi chiama puo' aver chiesto piu' valori di quanti ne entrino in una
     # richiesta sola.
+    # «Solo sottotitolati» si legge come «non doppiato in italiano», non come «ha una
+    # traccia giapponese». Sono due domande diverse e la seconda sbaglia da entrambi i
+    # lati: quasi ogni anime ha il giapponese, Naruto compreso, quindi non escludeva
+    # nulla -- 23 schede su 23, 14 con tanto di scritta DUB sopra; e un donghua con la
+    # sola traccia cinese lo escludeva pur non essendo doppiato. Un filtro che sembra
+    # acceso e non morde e' peggio di nessun filtro, perche' l'elenco sembra una
+    # risposta.
     lingue = _lingue(record)
-    if dub == "0" and LANG_JPN not in lingue:
+    if dub == "0" and LANG_ITA in lingue:
         return False
     if dub == "1" and LANG_ITA not in lingue:
         return False
