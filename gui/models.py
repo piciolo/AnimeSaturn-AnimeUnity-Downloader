@@ -9,6 +9,39 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+def edizione_di(slug: object) -> str:
+    """L'edizione che uno slug dichiara, vuota per la maggior parte di essi.
+
+    Un portale puo' tenere il doppiaggio e il sottotitolato **sotto lo stesso anime**:
+    AnimeUnity lo fa da quando e' stato ricostruito. L'app mostra una scheda per
+    edizione, e quella secondaria porta la propria lingua dopo una chiocciola --
+    ``1469-naruto@jpn``. Chi non ne ha una non ha niente da distinguere: la stragrande
+    maggioranza degli slug, compresi tutti quelli salvati prima che le edizioni
+    esistessero.
+    """
+    return str(slug or "").partition("@")[2]
+
+
+def nome_con_edizione(title: str, slug: object = "") -> str:
+    """Il nome sotto cui tenere quell'anime sul disco, edizione compresa.
+
+    I file delle due edizioni **non possono stare insieme**: hanno lo stesso titolo e
+    quindi lo stesso nome, quindi scaricare l'episodio 1 doppiato dopo averlo scaricato
+    sottotitolato sovrascriverebbe il primo -- lo stesso guaio delle tre risoluzioni che
+    finivano in un file solo, e si vedrebbe allo stesso modo: un video che non si apre.
+    Peggio ancora senza scaricare niente, perche' il segno «gia' presente» guarda i nomi
+    nella cartella, e avrebbe dichiarato scaricata l'edizione che non c'e'.
+
+    Separarle per cartella invece che per nome del file ha una ragione: la cartella
+    distingue gia' tutto il resto -- la coda, i file ``.part``, il controllo di cio' che
+    c'e' su disco e la ricerca della copia locale -- quindi non resta niente da
+    insegnare a nessuno. Le raccolte gia' scaricate non si muovono: il marcatore esiste
+    solo per l'edizione che prima non era nemmeno apribile.
+    """
+    edizione = edizione_di(slug)
+    return f"{title} (SUB ITA)" if edizione else title
+
+
 @dataclass
 class Anime:
     """A single anime entry as parsed from a catalogue card."""

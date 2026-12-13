@@ -24,13 +24,14 @@ Uso: python verify_animeunity.py
 from __future__ import annotations
 
 import sys
+import urllib.parse
 
 sys.path.insert(0, r"F:\AnimeSaturnDownloader\Windows APP")
 
 import httpx  # noqa: E402
 
 from gui.net import build_filename, quality_in_url  # noqa: E402
-from gui.models import Episode  # noqa: E402
+from gui.models import Episode, nome_con_edizione  # noqa: E402
 from gui.sources.animeunity import AnimeUnitySource  # noqa: E402
 from gui.sources.animeunity_client import (  # noqa: E402
     DEFAULT_BASE_URL,
@@ -95,6 +96,61 @@ film = src.search(page=1, filters={"type": ["2"]})
 prova("tipo «film»: tutte le schede sono film",
       bool(film) and all((s.get("type") or "") == "movie" for s in film),
       sorted({s.get("type") for s in film}))
+
+print()
+print("un anime che esiste in due lingue diventa due schede:")
+nar = [s for s in src.search(title="naruto") if str(s.get("title")).lower() == "naruto"]
+doppiata = next((s for s in nar if s.get("dubbed")), {})
+sottotitolata = next((s for s in nar if not s.get("dubbed")), {})
+prova("«Naruto» esce doppiato e sottotitolato", len(nar) == 2,
+      [(s.get("slug"), s.get("dubbed")) for s in nar])
+prova("il doppiato tiene lo slug di sempre, senza marcatore",
+      "@" not in str(doppiata.get("slug", "@")), doppiata.get("slug"))
+prova("il sottotitolato dichiara la sua lingua",
+      str(sottotitolata.get("slug", "")).endswith("@jpn"), sottotitolata.get("slug"))
+solo_sot = [s.get("slug") for s in src.search(title="naruto", dub="0")
+            if str(s.get("title")).lower() == "naruto"]
+solo_dop = [s.get("slug") for s in src.search(title="naruto", dub="1")
+            if str(s.get("title")).lower() == "naruto"]
+prova("«solo sottotitolati» porta quella, e non l'altra",
+      solo_sot == [sottotitolata.get("slug")], solo_sot)
+prova("«solo doppiati» il contrario", solo_dop == [doppiata.get("slug")], solo_dop)
+
+ep_dop = src.fetch_anime_detail(doppiata.get("slug", ""), 220).get("episodes") or []
+ep_sot = src.fetch_anime_detail(sottotitolata.get("slug", ""), 220).get("episodes") or []
+prova("le due edizioni hanno gli stessi episodi",
+      len(ep_dop) == len(ep_sot) == 220, "%d contro %d" % (len(ep_dop), len(ep_sot)))
+prova("ma non lo stesso video",
+      bool(ep_dop) and bool(ep_sot)
+      and ep_dop[0]["watch_path"] != ep_sot[0]["watch_path"],
+      "%s contro %s" % (ep_dop[0]["watch_path"] if ep_dop else "-",
+                        ep_sot[0]["watch_path"] if ep_sot else "-"))
+
+
+def nome_dal_cdn(watch_path: str) -> str:
+    """Come il portale stesso chiama quel file: lo dice nell'indirizzo firmato."""
+    indirizzo = src.resolve_download_url(watch_path, "480p")
+    query = urllib.parse.urlparse(indirizzo).query
+    return urllib.parse.parse_qs(query).get("filename", [""])[0]
+
+
+if ep_dop and ep_sot:
+    nome_dop = nome_dal_cdn(ep_dop[0]["watch_path"])
+    nome_sot = nome_dal_cdn(ep_sot[0]["watch_path"])
+    prova("ed e' il portale stesso a confermare quale traccia e' quale",
+          "SUB" in nome_sot.upper() and "SUB" not in nome_dop.upper(),
+          "%s contro %s" % (nome_dop, nome_sot))
+
+vecchio = src.fetch_anime_detail(str(doppiata.get("slug", "")).partition("@")[0], 220)
+vecchi = vecchio.get("episodes") or []
+prova("uno slug salvato prima delle edizioni indica ancora l'italiano",
+      bool(vecchi) and bool(ep_dop) and vecchi[0]["watch_path"] == ep_dop[0]["watch_path"],
+      "%s contro %s" % (vecchi[0]["watch_path"] if vecchi else "-",
+                        ep_dop[0]["watch_path"] if ep_dop else "-"))
+prova("e le due edizioni non finiscono nella stessa cartella",
+      nome_con_edizione("Naruto", doppiata.get("slug"))
+      != nome_con_edizione("Naruto", sottotitolata.get("slug")),
+      nome_con_edizione("Naruto", sottotitolata.get("slug")))
 
 print()
 print("la pagina 2 e' davvero un'altra pagina:")

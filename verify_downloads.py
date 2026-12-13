@@ -25,6 +25,7 @@ import time
 
 sys.path.insert(0, r"F:\AnimeSaturnDownloader\Windows APP")
 
+from gui.models import edizione_di, nome_con_edizione  # noqa: E402
 from gui.sources.animeunity_client import (  # noqa: E402
     AnimeUnityClient,
     make_watch_path,
@@ -166,6 +167,19 @@ for _ in range(3):
 passato = time.monotonic() - inizio
 prova("tre chiamate non partono tutte insieme", passato >= 0.55,
       "sono passati %.2f s, attesi almeno 0.60" % passato)
+
+print()
+print("le due edizioni non si scrivono addosso:")
+prova("l'edizione predefinita tiene la cartella di sempre",
+      nome_con_edizione("Naruto", "1469-naruto") == "Naruto")
+prova("la sottotitolata ha la sua",
+      nome_con_edizione("Naruto", "1469-naruto@jpn") == "Naruto (SUB ITA)")
+prova("e la distinzione regge anche su una traccia che non e' il giapponese",
+      nome_con_edizione("Fei Ren Zai", "900-fei-ren-zai@chn") == "Fei Ren Zai (SUB ITA)")
+for slug in ("", None, "naruto-ita-ZSYWi", "1469-naruto"):
+    prova("%-18r non muove niente" % slug,
+          nome_con_edizione("Naruto", slug) == "Naruto")
+prova("l'edizione si rilegge dallo slug", edizione_di("1469-naruto@jpn") == "jpn")
 
 print()
 print("tutto a posto" if guai == 0 else "%d prove fallite" % guai)

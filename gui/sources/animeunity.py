@@ -118,6 +118,35 @@ def _doppiato(record: dict) -> bool:
     return LANG_ITA in _lingue(record)
 
 
+def _edizioni(record: dict) -> list[tuple[str, bool]]:
+    """Le edizioni da mostrare di quell'anime: una per lingua d'ascolto.
+
+    Il portale ricostruito tiene doppiaggio e sottotitolato sotto **lo stesso id** --
+    dichiarati in ``variants``, e poi traccia per traccia dentro ``videos`` di ogni
+    episodio. L'app invece ragiona come i portali da cui viene: una scheda, una lingua,
+    con la scritta DUB o senza. Lasciato com'era, un anime con entrambe compariva una
+    volta sola e in italiano, e il suo sottotitolato non era raggiungibile in nessun
+    modo: escluso da «solo sottotitolati» perche' doppiato, e servito in italiano
+    sotto «Sub e Dub».
+
+    Le tracce non italiane si accorpano in un'edizione sola: a chi guarda interessa che
+    non sia doppiato, non se l'originale sia giapponese o cinese. Fra quelle si preferisce
+    ``jpn``, che e' la lingua di quasi tutto il catalogo.
+
+    Un record che non dichiara lingue resta una scheda sola. Non e' un caso teorico: i
+    campi di questo portale arrivano vuoti piu' spesso di quanto si creda, e inventargli
+    un'edizione lo farebbe sparire dai filtri invece di mostrarlo.
+    """
+    lingue = _lingue(record)
+    altre = sorted(lingue - {LANG_ITA})
+    edizioni: list[tuple[str, bool]] = []
+    if LANG_ITA in lingue:
+        edizioni.append((LANG_ITA, True))
+    if altre:
+        edizioni.append((LANG_JPN if LANG_JPN in altre else altre[0], False))
+    return edizioni or [("", False)]
+
+
 def _locandina(record: dict) -> str:
     """L'indirizzo della locandina, qualunque forma il portale usi.
 
@@ -137,23 +166,32 @@ def _locandina(record: dict) -> str:
     return ""
 
 
-def _video_scelto(episodio: dict) -> object:
-    """La traccia da scaricare per quell'episodio: l'italiana se c'e'.
+def _video_scelto(episodio: dict, lingua: str = "") -> object:
+    """La traccia da scaricare per quell'episodio, nella lingua dell'edizione aperta.
 
     L'ordine di ``videos`` **non e' stabile** -- misurato: su alcuni anime il giapponese
     viene prima del cinese -- quindi si sceglie leggendo la lingua, mai prendendo la
-    prima. Senza italiano si tiene la prima disponibile: meglio l'episodio in lingua
-    originale che nessun episodio.
+    prima. Senza la lingua chiesta si tiene la prima disponibile: meglio l'episodio in
+    un'altra lingua che nessun episodio.
 
-    L'italiano per primo si regge su ``_record_passa``: con «solo sottotitolati» le
-    schede doppiate non arrivano fin qui, quindi preferire l'italiano non puo' servire
-    un doppiaggio a chi ha chiesto i sottotitoli. Se un giorno quel filtro tornasse a
-    lasciar passare le doppiate, questa riga diventerebbe una bugia.
+    Con ``lingua`` la scelta e' **secca**: quella traccia o niente. Ripiegare sarebbe
+    peggio del buco, perche' il ripiego naturale e' l'italiano e finirebbe esattamente
+    dove non deve, cioe' in mano a chi ha aperto l'edizione sottotitolata. Un episodio
+    senza quella traccia non esiste in quell'edizione, e l'elenco lo dice saltandolo.
+
+    Senza ``lingua`` l'ordine resta quello di prima, l'italiano per primo: e' il caso
+    degli slug salvati quando l'edizione non esisteva ancora, e cambiarlo cambierebbe
+    sotto i piedi la lingua di una serie gia' iniziata.
     """
     video = [v for v in (episodio.get("videos") or []) if isinstance(v, dict)]
-    for lingua in (LANG_ITA, LANG_JPN):
+    if lingua:
+        return next(
+            (v["id"] for v in video if v.get("language") == lingua and v.get("id")),
+            None,
+        )
+    for voluta in (LANG_ITA, LANG_JPN):
         for v in video:
-            if v.get("language") == lingua and v.get("id"):
+            if v.get("language") == voluta and v.get("id"):
                 return v["id"]
     return video[0].get("id") if video and video[0].get("id") else None
 
@@ -193,22 +231,13 @@ def _record_passa(
 
     E' la garanzia: l'API accetta un valore solo per campo, quindi con una scelta
     multipla il vincolo non puo' viaggiare nella richiesta. Qui invece vale sempre.
+
+    Il doppiaggio **non** si decide qui, e ``dub`` resta solo per chi chiama da fuori:
+    un anime con entrambe le tracce diventa due schede (vedi :func:`_edizioni`), e
+    scartare il record intero ne perderebbe una. La scelta si fa per edizione, dentro
+    ``search``, dove si sa quale delle due si sta per mostrare.
     """
-    # Il doppiaggio, letto dalle lingue che il portale dichiara. Il vincolo viaggia
-    # anche nella richiesta -- ``language=ita`` o ``jpn`` -- ma qui si ricontrolla,
-    # perche' chi chiama puo' aver chiesto piu' valori di quanti ne entrino in una
-    # richiesta sola.
-    # «Solo sottotitolati» si legge come «non doppiato in italiano», non come «ha una
-    # traccia giapponese». Sono due domande diverse e la seconda sbaglia da entrambi i
-    # lati: quasi ogni anime ha il giapponese, Naruto compreso, quindi non escludeva
-    # nulla -- 23 schede su 23, 14 con tanto di scritta DUB sopra; e un donghua con la
-    # sola traccia cinese lo escludeva pur non essendo doppiato. Un filtro che sembra
-    # acceso e non morde e' peggio di nessun filtro, perche' l'elenco sembra una
-    # risposta.
-    lingue = _lingue(record)
-    if dub == "0" and LANG_ITA in lingue:
-        return False
-    if dub == "1" and LANG_ITA not in lingue:
+    if dub and not any(doppiata == (dub == "1") for _, doppiata in _edizioni(record)):
         return False
 
     anni = richiesti.get("year") or []
@@ -323,10 +352,10 @@ class AnimeUnitySource(AnimeSource):
                 return ""
             return tabella[valori[0]] if tabella else valori[0]
 
-        # Una pagina, una richiesta. Prima ne servivano tre: l'archivio sapeva vincolare
-        # «doppiati» ma non «non doppiati», quindi per «solo sottotitolati» si leggeva una
-        # finestra di novanta record e se ne scartavano a mano. Adesso il portale filtra
-        # in entrambe le direzioni e la finestra non ha piu' ragione di esistere.
+        # Una pagina, una richiesta. Prima ne servivano tre: per «solo sottotitolati» si
+        # leggeva una finestra di novanta record e se ne scartavano a mano. Il vincolo
+        # che il portale sa applicare e' «doppiati» (``language=ita``); i sottotitolati
+        # restano affar nostro, ma si decidono su una pagina sola, qui sotto.
         pagina = self.client.search(
             title or None,
             sort_by=_ORDER_MAP.get(sort, ""),
@@ -338,8 +367,15 @@ class AnimeUnitySource(AnimeSource):
             season=uno("season", _SEASON_MAP),
         )
         grezzi = pagina.get("data") or []
-        records = [r for r in grezzi if _record_passa(r, richiesti, dub)]
-        return self.tag([self._to_card(r) for r in records])
+        records = [r for r in grezzi if _record_passa(r, richiesti)]
+        return self.tag(
+            [
+                self._to_card(r, lingua, doppiata)
+                for r in records
+                for lingua, doppiata in _edizioni(r)
+                if not dub or doppiata == (dub == "1")
+            ]
+        )
 
     def suggest(self, query: str) -> list[dict]:
         """I primi risultati per un termine, dall'indirizzo che il portale dedica a questo.
@@ -375,31 +411,58 @@ class AnimeUnitySource(AnimeSource):
                     "dubbed": card["dubbed"],
                     "type": card["type"],
                 }
-                for card in (self._to_card(r) for r in records[:10])
-            ]
+                for card in (
+                    # Anche qui una scheda per edizione, altrimenti il suggerimento
+                    # aprirebbe l'italiano a chi ha cercato il sottotitolato. Il taglio
+                    # a dieci si applica dopo, sulle schede: su venti record tagliati
+                    # prima, le edizioni della ventesima non comparirebbero mai.
+                    self._to_card(r, lingua, doppiata)
+                    for r in records
+                    for lingua, doppiata in _edizioni(r)
+                )
+            ][:10]
         )
 
     def fetch_anime_detail(self, slug: str, episodes_count: int = 0) -> dict:
-        """Episodes for ``<id>-<slug>``.
+        """Episodes for ``<id>-<slug>``, or ``<id>-<slug>@<lingua>`` for an edition.
 
         The endpoint returns episodes in ranges, so it needs to know how many to ask for;
         when the caller does not say, a generous ceiling covers even very long series.
+
+        Il marcatore dopo la chiocciola e' l'edizione: dice quale traccia prendere quando
+        l'episodio ne ha piu' d'una. Senza marcatore si resta a com'era, cioe' l'italiano
+        per primo -- ed e' voluto, perche' gli slug salvati prima di questa modifica, nei
+        preferiti e nella cronologia, non ne hanno uno e devono continuare a indicare
+        quello che indicavano.
         """
-        anime_id = str(slug).split("-", 1)[0]
+        base, _, lingua = str(slug).partition("@")
+        anime_id = base.split("-", 1)[0]
         records = self.client.get_episodes(anime_id, episodes_count or 0)
-        episodes = []
-        for rec in records:
-            video = _video_scelto(rec)
-            if not rec.get("id") or not video:
-                continue
-            episodes.append(
-                {
-                    "number": str(rec.get("number") or ""),
-                    # Due numeri, non uno: le risoluzioni si chiedono all'episodio, il
-                    # file al video, e vengono da tabelle diverse.
-                    "watch_path": make_watch_path(rec["id"], video),
-                }
-            )
+
+        def elenco(voluta: str) -> list[dict]:
+            trovati = []
+            for rec in records:
+                video = _video_scelto(rec, voluta)
+                if not rec.get("id") or not video:
+                    continue
+                trovati.append(
+                    {
+                        "number": str(rec.get("number") or ""),
+                        # Due numeri, non uno: le risoluzioni si chiedono all'episodio,
+                        # il file al video, e vengono da tabelle diverse.
+                        "watch_path": make_watch_path(rec["id"], video),
+                    }
+                )
+            return trovati
+
+        episodes = elenco(lingua)
+        # La rete di sicurezza, e si vede a quali condizioni scatta: una lingua chiesta,
+        # degli episodi esistenti, e nemmeno uno che la dichiari. Vorrebbe dire che la
+        # lingua sta nella scheda dell'anime ma non nei suoi video, e allora una pagina
+        # vuota non informerebbe nessuno -- meglio gli episodi che ci sono. Se il portale
+        # smettesse di etichettare le tracce, l'edizione sparirebbe senza questa riga.
+        if lingua and records and not episodes:
+            episodes = elenco("")
         return {"episodes": episodes, "plot": "", "genres": []}
 
     def resolve_download_url(self, watch_path: str, quality: str = "") -> str:
@@ -410,8 +473,15 @@ class AnimeUnitySource(AnimeSource):
 
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _to_card(record: dict) -> dict:  # noqa: C901 - una mappatura, non una logica
-        """Turn an AnimeUnity API record into the card shape the app already renders."""
+    def _to_card(  # noqa: C901 - una mappatura, non una logica
+        record: dict, lingua: str = "", doppiata: bool | None = None
+    ) -> dict:
+        """Turn an AnimeUnity API record into the card shape the app already renders.
+
+        ``lingua`` e ``doppiata`` sono l'edizione che questa scheda rappresenta. Senza,
+        si prende la prima che il record offre, cioe' l'italiana quando esiste: e' il
+        comportamento di prima, per i pochi punti che chiamano senza saperne nulla.
+        """
         title = (
             record.get("title")
             or record.get("title_it")
@@ -429,14 +499,26 @@ class AnimeUnitySource(AnimeSource):
             for v in (record.get("title"), record.get("title_ja"), record.get("title_it"))
             if v and str(v).strip() and str(v) != "None"
         ]
+        edizioni = _edizioni(record)
+        if doppiata is None:
+            lingua, doppiata = edizioni[0]
+        # Its episode endpoint is addressed as "<id>-<slug>", so that is the slug.
+        identificativo = f"{anime_id}-{slug}" if anime_id else slug
+        # Il marcatore si appende **solo quando senza di esso le due edizioni avrebbero
+        # lo stesso identificativo**, e solo a quella sottotitolata. Cosi' ogni slug gia'
+        # salvato -- un preferito, una riga di cronologia, un punto di ripresa -- continua
+        # a indicare cio' che indicava, e le stringhe nuove esistono soltanto per
+        # l'edizione che prima non era apribile in nessun modo. Appenderlo sempre avrebbe
+        # fatto comparire due volte nei preferiti lo stesso anime, una per ciascuna forma.
+        if len(edizioni) > 1 and not doppiata and lingua:
+            identificativo = f"{identificativo}@{lingua}"
         return {
-            # Its episode endpoint is addressed as "<id>-<slug>", so that is the slug.
-            "slug": f"{anime_id}-{slug}" if anime_id else slug,
+            "slug": identificativo,
             "aliases": aliases,
             "title": str(title).strip(),
             "poster": _locandina(record),
             "type": record.get("type") or "",
-            "dubbed": _doppiato(record),
+            "dubbed": bool(doppiata),
             "episodes_count": _quanti_episodi(record),
             "year": str(record.get("year") or ""),
             "score": str(record.get("score") or ""),

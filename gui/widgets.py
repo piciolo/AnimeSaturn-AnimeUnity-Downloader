@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from .models import Anime
+from .models import Anime, edizione_di
 from .net import AnimeSaturnClient
 from .theme import ACCENT, ACCENT_HOVER
 from .workers import PosterWorker
@@ -423,6 +423,14 @@ class AnimeCard(QFrame):
             badges.addWidget(_badge(anime.year))
         if anime.dubbed:
             badges.addWidget(_badge("DUB", "BadgeDub"))
+        elif edizione_di(anime.slug):
+            # Marcata solo dove serve a distinguere. Un anime che esiste in entrambe le
+            # lingue mostra due schede con lo stesso titolo, la stessa locandina e lo
+            # stesso numero di episodi: senza questo bollino la seconda sembrerebbe un
+            # doppione, e il doppione e' la prima cosa che si scarta con lo sguardo.
+            # Gli anime che esistono solo sottotitolati -- quasi tutto il catalogo --
+            # non hanno niente da cui distinguersi e restano puliti.
+            badges.addWidget(_badge("SUB", "BadgeSub"))
         badges.addStretch(1)
         layout.addLayout(badges)
 

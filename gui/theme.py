@@ -174,6 +174,14 @@ QLabel#BadgeDub {{
     padding: 2px 6px;
     font-size: 11px;
 }}
+QLabel#BadgeSub {{
+    background: rgba(58, 190, 178, 0.16);
+    border: 1px solid #3abeb2;
+    color: #7fe3da;
+    border-radius: 8px;
+    padding: 2px 6px;
+    font-size: 11px;
+}}
 
 /* Tabs */
 QTabWidget::pane {{ border: none; background: {BG}; }}

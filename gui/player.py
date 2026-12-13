@@ -321,7 +321,9 @@ class PlayerWindow(QDialog):
 
     # Il portale viaggia col segnale: senza, chi accoda non sa a chi chiedere
     # l'indirizzo e lo chiedeva sempre ad AnimeSaturn.
-    download_requested = Signal(str, object, str)  # anime_title, Episode, source_id
+    # Lo slug viaggia col resto perche' porta l'edizione: senza, scaricare dal player
+    # un episodio sottotitolato lo scriverebbe nella cartella del doppiaggio.
+    download_requested = Signal(str, object, str, str)  # title, Episode, source_id, slug
     progress = Signal(int, int, bool)            # position_ms, duration_ms, finished
     ended = Signal()                             # reached the end / go to the next episode
     previous_requested = Signal()                # go to the previous episode
@@ -1144,6 +1146,7 @@ class PlayerWindow(QDialog):
             self.anime_title,
             self.episode,
             getattr(self.episode, "source_id", "") or self.source_id,
+            self.slug,
         )
         self.download_button.setText("✓  In coda")
         self.download_button.setEnabled(False)

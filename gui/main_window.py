@@ -37,7 +37,7 @@ from .favorites import FavoritesStore
 from .sources import SourceRegistry
 from .history import WatchHistory, format_progress, sibling_watch_path
 from .portal_filter import LEGACY_PORTAL, entry_portal
-from .models import Anime, Episode
+from .models import Anime, Episode, nome_con_edizione
 from .portal_picker import app_title, choose_portal, portal_label
 from .net import (
     DUB_OPTIONS,
@@ -2087,7 +2087,7 @@ class MainWindow(QMainWindow):
 
         # Look at what is already on disk so completed/incomplete episodes are marked.
         folder = Path(self.settings.download_dir) / sanitize_name(
-            self._detail_anime.title
+            nome_con_edizione(self._detail_anime.title, self._detail_anime.slug)
         )
         try:
             existing_names = [p.name for p in folder.iterdir()] if folder.is_dir() else []
@@ -2198,7 +2198,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         # Prefer an already-downloaded copy (instant, offline) when we have one.
         if not local_path:
-            local_path = self._find_local_file(anime_title, episode.number)
+            local_path = self._find_local_file(anime_title, episode.number, slug)
         if resume_ms is None:
             resume_ms = self.history.resume_position(anime_title, episode.number)
         window = PlayerWindow(
@@ -2284,7 +2284,7 @@ class MainWindow(QMainWindow):
             watch = sibling_watch_path(player.episode.watch_path, number)
         player.play_episode(
             Episode(number, watch),
-            local_path=self._find_local_file(player.anime_title, number),
+            local_path=self._find_local_file(player.anime_title, number, player.slug),
             resume_ms=self.history.resume_position(player.anime_title, number),
         )
 
@@ -2303,9 +2303,15 @@ class MainWindow(QMainWindow):
                 return episode.watch_path or ""
         return ""
 
-    def _find_local_file(self, title: str, number: str) -> str:
-        """Path to the downloaded ``.mp4`` for an episode, or ``""`` if not present."""
-        folder = Path(self.settings.download_dir) / sanitize_name(title)
+    def _find_local_file(self, title: str, number: str, slug: str = "") -> str:
+        """Path to the downloaded ``.mp4`` for an episode, or ``""`` if not present.
+
+        Lo slug serve per l'edizione: senza, aprire la scheda doppiata riprodurrebbe il
+        file sottotitolato che porta lo stesso nome in un'altra cartella.
+        """
+        folder = Path(self.settings.download_dir) / sanitize_name(
+            nome_con_edizione(title, slug)
+        )
         if not folder.is_dir():
             return ""
         prefix = f"{sanitize_name(title)} - Ep {episode_label(Episode(str(number), ''))}"
@@ -2317,8 +2323,12 @@ class MainWindow(QMainWindow):
             return ""
         return ""
 
-    def _enqueue_one(self, anime_title: str, episode: Episode, source_id: str = "") -> None:
-        dest_dir = Path(self.settings.download_dir) / sanitize_name(anime_title)
+    def _enqueue_one(
+        self, anime_title: str, episode: Episode, source_id: str = "", slug: str = ""
+    ) -> None:
+        dest_dir = Path(self.settings.download_dir) / sanitize_name(
+            nome_con_edizione(anime_title, slug)
+        )
         self._enqueue_download(anime_title, episode, dest_dir, source_id)
         self.tabs.setCurrentIndex(self._downloads_tab_index)
         self._update_empty_queue()
@@ -2337,7 +2347,9 @@ class MainWindow(QMainWindow):
             return
 
         anime = self._detail_anime
-        dest_dir = Path(self.settings.download_dir) / sanitize_name(anime.title)
+        dest_dir = Path(self.settings.download_dir) / sanitize_name(
+            nome_con_edizione(anime.title, anime.slug)
+        )
 
         saltati = 0
         for episode in episodes:
