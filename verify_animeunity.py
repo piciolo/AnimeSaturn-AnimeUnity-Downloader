@@ -92,6 +92,12 @@ prova("«doppiati»: tutte le schede lo sono",
 sot = src.search(page=1, dub="0")
 prova("«sottotitolati»: la pagina resta piena, senza finestre da 90 record",
       len(sot) >= 25, "schede = %d" % len(sot))
+# La prova che mancava, ed e' per questo che il filtro rotto non si e' visto: una
+# pagina piena puo' esserlo di schede doppiate. Chiedere «ha il giapponese» le
+# lasciava passare tutte.
+prova("«sottotitolati»: e nessuna di quelle schede e' doppiata",
+      all(not s.get("dubbed") for s in sot),
+      "doppiate %d su %d" % (sum(1 for s in sot if s.get("dubbed")), len(sot)))
 film = src.search(page=1, filters={"type": ["2"]})
 prova("tipo «film»: tutte le schede sono film",
       bool(film) and all((s.get("type") or "") == "movie" for s in film),
