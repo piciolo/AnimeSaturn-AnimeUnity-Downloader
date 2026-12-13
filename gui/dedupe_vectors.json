@@ -3,7 +3,8 @@
     "Casi che fissano come i risultati di portali diversi si fondono in uno solo.",
     "Li eseguono sia l'app Windows (verify_dedupe.py) sia quella Android",
     "(tool/verify_dedupe.dart): se le due implementazioni divergono, il test lo dice.",
-    "'expected' elenca i gruppi come indici dei record in ingresso."
+    "'expected' elenca i gruppi come indici dei record in ingresso.",
+    "'dubbed' fa parte dell'identita': due edizioni dello stesso anime non si fondono."
   ],
   "cases": [
     {
@@ -248,6 +249,76 @@
           0,
           1,
           2
+        ]
+      ]
+    },
+    {
+      "name": "doppiato e sottotitolato sono due schede, non una",
+      "records": [
+        {
+          "source_id": "animeunity",
+          "title": "Naruto"
+        },
+        {
+          "source_id": "animeunity",
+          "title": "Naruto",
+          "dubbed": true
+        }
+      ],
+      "expected": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "name": "l'edizione si fonde fra portali, l'altra resta per conto suo",
+      "records": [
+        {
+          "source_id": "animesaturn",
+          "title": "Naruto"
+        },
+        {
+          "source_id": "animeunity",
+          "title": "Naruto",
+          "dubbed": true
+        },
+        {
+          "source_id": "animeunity",
+          "title": "Naruto"
+        }
+      ],
+      "expected": [
+        [
+          0,
+          2
+        ],
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "name": "a separare le edizioni e' il doppiaggio, non il marcatore nel titolo",
+      "records": [
+        {
+          "source_id": "animesaturn",
+          "title": "Naruto (ITA)",
+          "dubbed": true
+        },
+        {
+          "source_id": "animeunity",
+          "title": "Naruto",
+          "dubbed": true
+        }
+      ],
+      "expected": [
+        [
+          0,
+          1
         ]
       ]
     }

@@ -442,21 +442,31 @@ def _dedupe(records: list[dict]) -> list[dict]:
     The first occurrence wins the card (sources are in preference order), gains any field
     the other filled in, and keeps the list of portals that have it. That list is what
     makes the fallback possible when one portal cannot play an episode.
+
+    Doppiato e sottotitolato **non si fondono**, e fa parte dell'identita' del gruppo.
+    La chiave canonica lascia cadere di proposito il marcatore della lingua, cosi' «X» e
+    «X (ITA)» le sembrano la stessa cosa: senza questa distinzione le due edizioni
+    finivano in un gruppo solo, ne sopravviveva una -- la prima -- e dell'altra non
+    restava traccia. Misurato: cercando «naruto» con entrambi i portali usciva una sola
+    scheda, marcata DUB, e il Naruto sottotitolato non era raggiungibile da nessuna
+    parte. Fondere portali diversi e' il mestiere di questa funzione; fondere edizioni
+    diverse e' perdere quella che non vince.
     """
     merged: dict[int, dict] = {}
-    key_to_group: dict[str, int] = {}
+    key_to_group: dict[tuple[bool, str], int] = {}
     order: list[int] = []
 
     for record in records:
         keys = _all_keys(record)
         if not keys:
             keys = {record.get("slug") or ""}
+        doppiata = bool(record.get("dubbed"))
 
         # Among the groups this record could join, take the first that does not
         # disagree with it about the season.
         candidates = []
         for k in keys:
-            g = key_to_group.get(k)
+            g = key_to_group.get((doppiata, k))
             if g is not None and g not in candidates:
                 candidates.append(g)
         group = next(
@@ -493,7 +503,7 @@ def _dedupe(records: list[dict]) -> list[dict]:
         # Every name this record is known by now points at the group, so a later record
         # sharing any one of them lands here too.
         for k in keys:
-            key_to_group.setdefault(k, group)
+            key_to_group.setdefault((doppiata, k), group)
 
     result = []
     for g in order:
