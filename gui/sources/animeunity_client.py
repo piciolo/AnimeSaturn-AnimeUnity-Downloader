@@ -1,63 +1,117 @@
-"""AnimeUnity scraping client.
+"""Client per l'interfaccia JSON di AnimeUnity.
 
-Taken from the author's AnimeUnity downloader project and kept as-is: it is already
-proven against the live site, including the CSRF bootstrap the archive endpoint needs and
-the batched episode listing long series require. It is wrapped by ``animeunity.py`` rather
-than edited, so it can be refreshed from upstream without touching the adapter.
+Il portale e' stato ricostruito su Laravel e la sua interfaccia e' **pubblica**: niente
+token CSRF, niente sessione, niente cookie, nessuna intestazione obbligatoria. Il client
+precedente cercava un tag ``csrf-token`` che non esiste piu' e interrogava indirizzi che
+oggi rispondono 404: nessun cambio di dominio avrebbe potuto rimetterlo in piedi.
+
+Tre cose misurate sul sito vero, che sbagliano **in silenzio** se le si ignora, e che
+spiegano la forma di questo file:
+
+* ``/api/episodes/{id}/downloads`` vuole l'id dell'**episodio**. Dandogli quello di un
+  **video** risponde 200 con un contenuto valido ma di un altro anime: non c'e' errore da
+  intercettare, quindi qui si verifica che fra le voci compaia il video chiesto.
+* ``start`` degli episodi non e' uno scostamento: e' un filtro d'intervallo su
+  ``seq_number_start``. E ``total`` e' il numero d'episodio piu' alto, non quanti sono.
+  Una serie con buchi di numerazione consegna pagine corte **in mezzo**, percio' il ciclo
+  non si ferma su una pagina corta: si ferma quando ha superato ``total``.
+* il portale accetta **60 richieste al minuto per IP** e poi risponde 429. Le chiamate
+  sono percio' cadenzate da :class:`_Cadenza`, condivisa fra i fili.
 """
 
 
 from __future__ import annotations
 
-import json
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
-
-# Status codes that indicate the CSRF token / session has gone stale.
-_STALE_TOKEN_CODES = {403, 419}
 
 # Recognises a resolution token such as "1080p" or "720p".
 _QUALITY_PATTERN = re.compile(r"^\d{3,4}p$", re.IGNORECASE)
 
-# Fallback domain, used until the published list says otherwise. It was ".so",
-# which as of 2 November 2026 no longer resolves even as a name: the portal was
-# simply unreachable, and nothing could be done about it from here — there were
-# no candidates and no setting to correct it. See ``gui/portal_domains.py``,
-# which makes the list editable without shipping a new build.
-DEFAULT_BASE_URL = "https://www.animeunity.co"
+#: Il dominio di partenza, finche' l'elenco pubblicato non dice altro. Cambia spesso: vedi
+#: ``gui/portal_domains.py``, che rende l'elenco correggibile senza ricostruire l'app.
+DEFAULT_BASE_URL = "https://animeunity.cv"
 
-# Regex used to pull the direct download link out of the video page scripts.
-DOWNLOAD_LINK_PATTERN = re.compile(r"window\.downloadUrl\s*=\s*'(https?://[^\s']+)'")
-#: La risoluzione dentro l'indirizzo del file: ``.../16e3cbbe-.../1080p.mp4``.
+#: La risoluzione dentro l'indirizzo del file servito dal CDN.
 QUALITY_RE = re.compile(r"/(\d+)p\.mp4")
-CSRF_META_PATTERN = re.compile(r'name="csrf-token"\s+content="([^"]+)"')
 
-# The API paginates episodes; this is the maximum window it accepts per request.
+#: Quanti episodi consegna al massimo una chiamata. Il portale lo dichiara come
+#: ``tab_size``, e quello dichiarato ha la precedenza: questo e' solo il ripiego.
 EPISODE_BATCH_SIZE = 120
 
-# Ordering values accepted by the archive endpoint, mapped to friendly labels.
-ORDER_OPTIONS: dict[str, str | bool] = {
-    "Rilevanza": False,
-    "Popolarità": "Popolarità",
-    "Più visti": "Visite",
-    "Valutazione": "Valutazione",
+#: Secondi fra due chiamate all'interfaccia. Il portale ne accetta 60 al minuto per IP:
+#: un filo appena sopra il secondo tiene il margine senza rallentare l'uso normale, dove
+#: fra una chiamata e l'altra c'e' comunque una persona che legge.
+_API_MIN_INTERVAL = 1.05
+
+#: Le risoluzioni che l'app sa offrire, dalla piu' alta. Il portale ne dichiara di sue per
+#: ogni video, e sono quelle a decidere: questo elenco serve solo a ordinarle.
+QUALITY_ORDER = (1080, 720, 480, 360)
+
+#: Gli ordinamenti dell'archivio, dall'etichetta al valore di ``sort_by``.
+#:
+#: «Rilevanza» e' la stringa vuota e non un valore: senza ``sort_by`` l'archivio ordina
+#: per titolo, ma **con** un termine di ricerca ordina per pertinenza, che e' cio' che
+#: serve. Fra i valori accettati c'e' anche ``score_asc``, che sembra «dal peggiore» e non
+#: lo e': consegna titoli quasi senza voto in ordine di id. Non va offerto.
+ORDER_OPTIONS: dict[str, str] = {
+    "Rilevanza": "",
+    "Popolarità": "members",
+    "Più visti": "views",
+    "Valutazione": "score",
 }
+
+#: Le lingue dichiarate dal portale. Sono tre, non due: un'app che ragiona per
+#: «doppiato si'/no» sbaglia sui donghua, che sono in cinese.
+LANG_ITA = "ita"
+LANG_JPN = "jpn"
 
 _FIREFOX_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) "
     "Gecko/20100101 Firefox/121.0"
 )
 
-_HTML_HEADERS = {
+_API_HEADERS = {
     "User-Agent": _FIREFOX_UA,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
 }
+
+#: Separa, dentro un ``watch_path``, l'episodio dal video.
+#:
+#: Ne servono due: le risoluzioni si chiedono all'**episodio**, il file si chiede al
+#: **video**, e i due numeri vengono da tabelle diverse. Tenerne uno solo costringerebbe a
+#: una chiamata in piu' ogni volta per ritrovare l'altro.
+_WATCH_SEP = ":"
+
+
+def make_watch_path(episode_id: object, video_id: object) -> str:
+    """L'identificativo di un episodio per questa app: episodio e video insieme."""
+    return f"{episode_id}{_WATCH_SEP}{video_id}"
+
+
+def parse_watch_path(watch_path: str) -> tuple[str, str]:
+    """Episodio e video da un ``watch_path``, o due stringhe vuote.
+
+    Accetta anche la forma con il solo numero, che e' quella scritta nella cronologia
+    dalle versioni precedenti: li' il numero era il video, e l'episodio non si conosce.
+    Tornare ``("", "")`` e' la risposta giusta -- chi chiama rifara' la strada dalla
+    scheda invece di interrogare il portale con un identificativo che significa altro.
+    """
+    testo = str(watch_path or "").strip()
+    if _WATCH_SEP not in testo:
+        return ("", "")
+    episodio, _, video = testo.partition(_WATCH_SEP)
+    episodio, video = episodio.strip(), video.strip()
+    if not episodio.isdigit() or not video.isdigit():
+        return ("", "")
+    return (episodio, video)
 
 
 def sanitize_name(name: str) -> str:
@@ -67,299 +121,281 @@ def sanitize_name(name: str) -> str:
 
 
 def ping_domain(base_url: str) -> bool:
-    """True if ``base_url`` answers and is genuinely AnimeUnity.
+    """True se ``base_url`` risponde ed e' davvero AnimeUnity.
 
-    A 200 is not enough: a lapsed domain bought by someone else, or a parking
-    page, would answer happily. What is looked for is the CSRF tag in the
-    archive page — precisely the thing this client cannot work without. If it
-    is there the site is the right one and will serve us; if it is missing, the
-    domain would be useless anyway.
+    Si chiede l'archivio, cioe' **la cosa senza la quale questo client non lavora**, e si
+    guarda che risponda l'impaginatore che ci si aspetta. Un 200 non basterebbe: un
+    dominio scaduto e ricomprato, o una pagina di parcheggio, risponderebbero volentieri.
+
+    Prima si cercava un tag ``csrf-token`` nell'HTML. Quel tag non esiste piu' da quando
+    il portale e' stato ricostruito, quindi il controllo diceva «non e' AnimeUnity» del
+    sito vero di AnimeUnity -- e scartava ogni dominio, compreso quello giusto.
     """
     try:
         with httpx.Client(
             timeout=8.0, follow_redirects=True, verify=False  # noqa: S501
         ) as client:
             response = client.get(
-                f"{base_url.rstrip('/')}/archivio",
-                headers={"User-Agent": _FIREFOX_UA},
+                f"{base_url.rstrip('/')}/api/archive",
+                params={"page": 1},
+                headers=_API_HEADERS,
             )
             if response.status_code >= 400:
                 return False
-            return CSRF_META_PATTERN.search(response.text) is not None
+            dati = response.json()
     except (httpx.HTTPError, OSError, ValueError):
         return False
+    return isinstance(dati, dict) and isinstance(dati.get("data"), list) and (
+        "current_page" in dati
+    )
 
 
 class DownloadCancelled(Exception):
     """Raised internally when a download is cancelled by the user."""
 
 
-class AnimeUnityClient:
-    """Synchronous, thread-safe client for the AnimeUnity website.
+class _Cadenza:
+    """Un passo minimo fra una chiamata e l'altra, condiviso da tutti i fili.
 
-    A single instance is shared across worker threads. ``httpx.Client`` is safe for
-    concurrent requests; only the lazy CSRF-token bootstrap is guarded by a lock.
+    Il portale accetta 60 richieste al minuto per IP e poi risponde 429. Con i download a
+    lotti e i sondaggi in sottofondo quel tetto si tocca davvero, e toccarlo significa
+    vedere sparire meta' catalogo senza una spiegazione.
+
+    L'attesa avviene **tenendo il lucchetto**, e non e' una svista: serve proprio che i
+    fili si mettano in fila, perche' il limite e' dell'indirizzo IP, non del filo.
+    """
+
+    def __init__(self, intervallo: float) -> None:
+        self._intervallo = intervallo
+        self._lock = threading.Lock()
+        self._ultima = 0.0
+
+    def attendi(self) -> None:
+        with self._lock:
+            manca = self._ultima + self._intervallo - time.monotonic()
+            if manca > 0:
+                time.sleep(manca)
+            self._ultima = time.monotonic()
+
+
+class AnimeUnityClient:
+    """Client sincrono e usabile da piu' fili per l'interfaccia JSON di AnimeUnity.
+
+    Una sola istanza e' condivisa dai fili di lavoro: ``httpx.Client`` regge le richieste
+    concorrenti, e la cadenza delle chiamate e' l'unica cosa serializzata.
     """
 
     def __init__(self, base_url: str = DEFAULT_BASE_URL) -> None:
         self.base_url = base_url.rstrip("/")
         self.host = urlparse(self.base_url).netloc
         self._client = httpx.Client(
-            headers=_HTML_HEADERS,
+            headers=_API_HEADERS,
             timeout=30.0,
             follow_redirects=True,
-            verify=False,  # noqa: S501 - matches the original engine; cert varies by mirror
+            verify=False,  # noqa: S501 - il certificato cambia con lo specchio
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
-        self._csrf_token: str | None = None
-        self._token_lock = threading.Lock()
+        self._cadenza = _Cadenza(_API_MIN_INTERVAL)
 
     # ------------------------------------------------------------------ #
-    # Session / token handling
+    # La chiamata, cadenzata
     # ------------------------------------------------------------------ #
-    def _ensure_token(self) -> str:
-        """Fetch and cache the CSRF token (and session cookies) once."""
-        if self._csrf_token:
-            return self._csrf_token
+    def _api_get(self, path: str, params: dict | None = None) -> object:
+        """Una GET all'interfaccia, rispettando il tetto di richieste al minuto.
 
-        with self._token_lock:
-            if self._csrf_token:  # re-check inside the lock
-                return self._csrf_token
-            response = self._client.get(f"{self.base_url}/archivio")
-            response.raise_for_status()
-            match = CSRF_META_PATTERN.search(response.text)
-            if not match:
-                message = "Impossibile ottenere il token CSRF da AnimeUnity."
-                raise RuntimeError(message)
-            self._csrf_token = match.group(1)
-            return self._csrf_token
-
-    def _api_headers(self) -> dict[str, str]:
-        """Build headers for the JSON archive endpoint, including CSRF tokens."""
-        token = self._ensure_token()
-        headers = {
-            "User-Agent": _FIREFOX_UA,
-            "Accept": "application/json, text/plain, */*",
-            "Content-Type": "application/json;charset=UTF-8",
-            "X-CSRF-TOKEN": token,
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"{self.base_url}/archivio",
-            "Origin": self.base_url,
-        }
-        xsrf = self._client.cookies.get("XSRF-TOKEN")
-        if xsrf:
-            headers["X-XSRF-TOKEN"] = unquote(xsrf)
-        return headers
+        Un 429 non e' un guasto ma un «aspetta»: si aspetta quanto dice il portale e si
+        riprova una volta. Riprovare all'infinito trasformerebbe un rallentamento in un
+        blocco, e riprovare subito lo peggiorerebbe.
+        """
+        for ultimo_tentativo in (False, True):
+            self._cadenza.attendi()
+            response = self._client.get(
+                f"{self.base_url}{path}", params=params or {}
+            )
+            if response.status_code != 429 or ultimo_tentativo:
+                break
+            attesa = _to_int(response.headers.get("retry-after"), 5) or 5
+            time.sleep(min(max(attesa, 1), 60))
+        response.raise_for_status()
+        return response.json()
 
     # ------------------------------------------------------------------ #
-    # Search / browse
+    # Archivio e ricerca
     # ------------------------------------------------------------------ #
     def search(
         self,
         title: str | None = None,
         *,
-        order: str | bool = False,
-        offset: int = 0,
-        dubbed: bool = False,
+        sort_by: str = "",
+        page: int = 1,
+        language: str = "",
         anime_type: str = "",
         year: str = "",
         status: str = "",
         season: str = "",
-    ) -> list[dict]:
-        """Query the archive endpoint and return the raw records list.
+    ) -> dict:
+        """Interroga l'archivio e torna l'impaginatore, non solo i record.
 
-        ``title`` empty/None with an ``order`` acts as a catalogue browse.
+        L'impaginatore si tiene tutto di proposito: porta ``last_page`` e ``total``, e con
+        quelli «c'e' altro da caricare» e' il confronto fra due numeri che il portale
+        dichiara, invece di una regola dedotta da quante schede sono arrivate.
+
+        Un termine di ricerca si passa come ``title`` e diventa ``query``: e' lo stesso
+        motore di ``/api/search``, ma impaginato. ``/api/search`` consegna al massimo venti
+        risultati e non sa andare oltre, quindi serve solo per i suggerimenti.
+
+        I parametri non riconosciuti **non** danno errore: l'archivio li ignora e
+        restituisce tutto. Percio' qui si inviano solo nomi misurati, e i vuoti si
+        omettono del tutto invece di mandarli vuoti.
         """
-        # I campi vuoti restano ``False``: e' cosi' che l'archivio intende "nessun
-        # vincolo". ``genres`` non e' fra questi di proposito -- il portale risponde
-        # 500 sia a un nome sia a una lista di nomi, quindi quel filtro si applica
-        # sui risultati invece che nella richiesta.
-        body = {
-            "title": title if title else False,
-            "type": anime_type or False,
-            "year": year or False,
-            "order": order,
-            "status": status or False,
-            "genres": False,
-            "offset": offset,
-            "dubbed": 1 if dubbed else False,
-            "season": season or False,
-        }
-        payload = self._post_archive(body)
-        records = payload.get("records", payload if isinstance(payload, list) else [])
-        return records or []
+        params: dict[str, object] = {"page": max(int(page or 1), 1)}
+        if title:
+            params["query"] = title
+        if sort_by:
+            params["sort_by"] = sort_by
+        if language:
+            params["language"] = language
+        if anime_type:
+            params["type"] = anime_type
+        if year:
+            params["year"] = year
+        if status:
+            params["status"] = status
+        if season:
+            params["season"] = season
+        dati = self._api_get("/api/archive", params)
+        return dati if isinstance(dati, dict) else {}
 
-    def _post_archive(self, body: dict, *, retry: bool = True) -> dict:
-        """POST to the archive endpoint, re-bootstrapping a stale CSRF token once."""
-        response = self._client.post(
-            f"{self.base_url}/archivio/get-animes",
-            headers=self._api_headers(),
-            content=json.dumps(body),
-        )
-        if response.status_code in _STALE_TOKEN_CODES and retry:
-            # The cached token/session likely expired: drop it and try again with a
-            # freshly fetched one (the next _api_headers() call re-bootstraps).
-            with self._token_lock:
-                self._csrf_token = None
-            return self._post_archive(body, retry=False)
+    def suggest(self, query: str) -> list[dict]:
+        """I primi risultati per un termine, per il riquadro dei suggerimenti.
 
-        response.raise_for_status()
-        return response.json()
-
-    # ------------------------------------------------------------------ #
-    # Episodes
-    # ------------------------------------------------------------------ #
-    def get_episodes(self, api_id: str, episodes_count: int) -> list[dict]:
-        """Return every episode record for the given ``id-slug``.
-
-        The endpoint only returns up to ``EPISODE_BATCH_SIZE`` episodes per call, so
-        long series are fetched in successive ranges.
+        Al massimo venti, e non si puo' chiederne di piu': non e' un limite nostro.
         """
-        api_url = f"{self.base_url}/info_api/{api_id}"
-        total = max(episodes_count, 1)
-        all_episodes: list[dict] = []
-
-        for start in range(1, total + 1, EPISODE_BATCH_SIZE):
-            end = min(start + EPISODE_BATCH_SIZE - 1, total)
-            response = self._client.get(
-                f"{api_url}/0",
-                params={"start_range": start, "end_range": end},
-                headers={"User-Agent": _FIREFOX_UA, "X-Requested-With": "XMLHttpRequest"},
-            )
-            response.raise_for_status()
-            all_episodes.extend(response.json().get("episodes", []))
-
-        return all_episodes
-
-    # ------------------------------------------------------------------ #
-    # Download-link resolution
-    # ------------------------------------------------------------------ #
-    def resolve_download_url(self, episode_id: int, quality: str = "") -> str:
-        """Turn an episode id into a direct ``.mp4`` download URL.
-
-        ``quality`` (``"1080p"``, ``"720p"``, ``"480p"``) e' una **preferenza**: vedi
-        :meth:`_at_quality` per cosa succede quando non esiste.
-        """
-        embed = self._client.get(f"{self.base_url}/embed-url/{episode_id}")
-        embed.raise_for_status()
-        video_page_url = embed.text.strip()
-        if not video_page_url.startswith("http"):
-            message = f"Embed URL non valido per l'episodio {episode_id}."
-            raise RuntimeError(message)
-
-        # Il ``Referer`` non e' decorazione: senza, il server del video risponde 403 e
-        # su questo portale non si riproduce ne' si scarica nulla. Misurato: con le sole
-        # intestazioni predefinite 403, con ``Origin`` ancora 403, con ``Referer`` 200.
-        #
-        # Si usa ``self.base_url`` e non un indirizzo fisso perche' il dominio di
-        # AnimeUnity cambia e viene curato a caldo: scritto a mano, tornerebbe a
-        # mentire al primo trasloco.
-        page = self._client.get(
-            video_page_url, headers={"Referer": f"{self.base_url}/"}
-        )
-        page.raise_for_status()
-        match = DOWNLOAD_LINK_PATTERN.search(page.text)
-        if not match:
-            message = f"Link di download non trovato per l'episodio {episode_id}."
-            raise RuntimeError(message)
-        return self._at_quality(match.group(1), quality)
-
-    def available_qualities(self, episode_id: int) -> list[str]:
-        """Le risoluzioni che esistono davvero per questo episodio, dalla piu' alta.
-
-        Il portale non le dichiara da nessuna parte. La pagina del player non ne porta
-        un elenco: verificato leggendo il contorno di ogni numero che vi compare, e
-        sono una tabella di costanti offuscate e dell'aritmetica di fuso orario
-        (``t>720||t<-720``). Contarle sembrava funzionare e non voleva dire niente.
-        L'unico modo onesto e' chiedere ai file.
-
-        Costa il risolvere -- due richieste, le stesse che servono per scaricare -- piu'
-        una sonda di due byte per ciascuna delle altre due risoluzioni. Quella che il
-        portale consegna esiste per definizione e non si prova.
-
-        Vuoto se la risoluzione non compare nemmeno nell'indirizzo: li' non c'e' scelta
-        da offrire, e dire «non lo so» e' meglio che indovinare.
-        """
-        url = self.resolve_download_url(episode_id)
-        corrente = QUALITY_RE.search(url)
-        if not corrente:
+        if not query.strip():
             return []
-        esistenti = {corrente.group(1)}
-        for voluta in ("1080", "720", "480"):
-            if voluta in esistenti:
+        dati = self._api_get("/api/search", {"q": query.strip()[:100]})
+        voci = dati.get("data") if isinstance(dati, dict) else None
+        return voci if isinstance(voci, list) else []
+
+    # ------------------------------------------------------------------ #
+    # Episodi
+    # ------------------------------------------------------------------ #
+    def get_episodes(self, anime_id: object, episodes_count: int = 0) -> list[dict]:
+        """Tutti gli episodi di un anime, in una lista sola.
+
+        ``start`` **non e' uno scostamento**: e' un filtro d'intervallo sul numero
+        d'episodio, e sceglie quelli il cui ``seq_number_start`` cade fra ``start`` e
+        ``start + tab_size - 1``. Di conseguenza una serie con buchi di numerazione, o con
+        record che coprono piu' episodi, consegna **pagine corte in mezzo**.
+
+        Per questo il ciclo non si ferma su una pagina corta ma quando ``start`` ha
+        superato ``total`` -- dove ``total`` e' il numero d'episodio piu' alto, non quanti
+        sono. Misurato: fermarsi sulla prima pagina corta leggeva 231 record su 1155.
+
+        ``episodes_count`` resta solo come rete: se il portale non dichiara un totale, si
+        usa quello che la scheda diceva.
+        """
+        episodi: list[dict] = []
+        visti: set[object] = set()
+        start = 1
+        totale: int | None = None
+        passo = EPISODE_BATCH_SIZE
+        for _ in range(200):  # una serie piu' lunga di 24000 episodi non esiste
+            dati = self._api_get(f"/api/anime/{anime_id}/episodes", {"start": start})
+            if not isinstance(dati, dict):
+                break
+            lotto = dati.get("episodes")
+            lotto = lotto if isinstance(lotto, list) else []
+            passo = _to_int(dati.get("tab_size"), passo) or passo
+            if totale is None:
+                totale = _to_int(dati.get("total"), 0) or int(episodes_count or 0)
+            for rec in lotto:
+                chiave = rec.get("id") if isinstance(rec, dict) else None
+                if chiave is not None and chiave not in visti:
+                    visti.add(chiave)
+                    episodi.append(rec)
+            start += passo
+            if not totale or start > totale:
+                break
+        return episodi
+
+    # ------------------------------------------------------------------ #
+    # Dal video al file
+    # ------------------------------------------------------------------ #
+    def _renditions(self, episode_id: object, video_id: object) -> list[int]:
+        """Le risoluzioni che quel video ha davvero, dalla piu' alta.
+
+        Il portale le dichiara: non si sondano piu' gli indirizzi uno per uno.
+
+        Il controllo sul video non e' una formalita'. Questo indirizzo vuole l'id
+        dell'**episodio**; dandogli quello di un **video** risponde 200 con un contenuto
+        perfettamente valido, ma di un altro anime. Non essendoci errore da intercettare,
+        l'unica difesa e' pretendere di ritrovare il video che si e' chiesto.
+        """
+        voci = self._api_get(f"/api/episodes/{episode_id}/downloads")
+        if not isinstance(voci, list):
+            return []
+        for voce in voci:
+            if not isinstance(voce, dict) or str(voce.get("id")) != str(video_id):
                 continue
-            esito = self._file_esiste(QUALITY_RE.sub(f"/{voluta}p.mp4", url))
-            if esito is None:
-                # Un sondaggio a metà è peggio di nessun sondaggio: l'elenco parziale
-                # verrebbe ricordato per tutta la sessione, e nasconderebbe una
-                # risoluzione che c'è. Meglio non sapere e offrire tutto.
-                return []
-            if esito:
-                esistenti.add(voluta)
-        return [f"{n}p" for n in sorted(esistenti, key=int, reverse=True)]
+            qualita = [
+                q
+                for q in (
+                    _to_int(r.get("quality")) if isinstance(r, dict) else None
+                    for r in (voce.get("renditions") or [])
+                )
+                if q
+            ]
+            return sorted(set(qualita), reverse=True)
+        message = (
+            f"Il video {video_id} non compare fra quelli dell'episodio {episode_id}: "
+            "l'elenco ricevuto e' di un altro anime."
+        )
+        raise RuntimeError(message)
 
-    def _file_esiste(self, url: str) -> bool | None:
-        """Se quel file c'è: ``True``, ``False``, oppure ``None`` per «non si è capito».
+    def available_qualities(self, watch_path: str) -> list[str]:
+        """Le risoluzioni di quell'episodio, come ``["1080p", "720p"]``.
 
-        Tre risposte e non due. Un 403, un 429, un 503 o una connessione caduta non
-        dicono «questa risoluzione non esiste»: letti come un no, nascondono una qualità
-        che c'era — e chi chiama ricorda la risposta, quindi la nasconderebbe per tutta
-        la sessione.
-
-        E si legge solo l'intestazione, senza tirare giù il corpo. ``Range`` è una
-        richiesta, non un obbligo: un server che la ignorasse risponderebbe 200 con il
-        file intero, e ``get`` lo bufferizza — centinaia di megabyte per sapere se un
-        file esiste. Con ``stream`` la connessione si chiude appena si è letto l'esito.
-
-        Un 200 su una richiesta parziale resta sospetto anche così: può essere quel
-        server, oppure una pagina d'errore servita con esito positivo. Il tipo del
-        contenuto distingue le due cose, e un ``text/...`` non è un video.
+        Dichiarate dal portale, quindi esatte e gratuite: niente piu' sonde.
         """
-        try:
-            with self._client.stream(
-                "GET", url, headers={"Range": "bytes=0-1"}
-            ) as sonda:
-                if sonda.status_code == 206:
-                    return True
-                if sonda.status_code == 200:
-                    tipo = sonda.headers.get("content-type", "").lower()
-                    return not tipo.startswith("text/")
-                if sonda.status_code in (404, 410):
-                    return False
-                return None
-        except httpx.HTTPError:
-            return None
+        episodio, video = parse_watch_path(watch_path)
+        if not episodio or not video:
+            return []
+        return [f"{q}p" for q in self._renditions(episodio, video)]
 
-    def _at_quality(self, url: str, quality: str) -> str:
-        """``url`` nella risoluzione preferita, se quella esiste davvero.
+    def resolve_download_url(self, watch_path: str, quality: str = "") -> str:
+        """L'indirizzo del file per quell'episodio, alla risoluzione voluta se esiste.
 
-        E' una preferenza e non una garanzia, e la differenza e' deliberata: non tutti
-        gli episodi hanno tutte le risoluzioni (misurato: «Akame ga Kill!» ha 720p e
-        480p e non ha il 1080p). Si prova percio' solo quella chiesta; se non c'e', si
-        tiene quella che il portale ha dato.
+        Il ripiego non e' piu' un tentativo: le risoluzioni sono dichiarate, quindi quella
+        chiesta o c'e' o non c'e', e quando non c'e' si prende la piu' alta disponibile
+        senza chiedere niente a nessuno.
 
-        Resta una rete di sicurezza anche adesso che :meth:`available_qualities` fa il
-        sondaggio in anticipo: quel sondaggio guarda un episodio e parla per tutta la
-        serie, e una puntata che si discosta deve comunque scaricarsi.
-
-        Il ripiego va in quella direzione per un motivo: un episodio piu' pesante del
-        voluto si scarica comunque, un episodio che non parte no. Fra le due, la scelta
-        che delude e' meglio di quella che fallisce.
-
-        Quando la qualita' chiesta e' gia' quella data, non si chiede niente a nessuno:
-        nel caso comune questo non costa una sola richiesta in piu'.
+        L'indirizzo finale e' firmato e vale 24 ore. Non si segue il rimando qui: si legge
+        l'indirizzo e lo si consegna a chi scarica, che su quello sa riprendere con Range.
         """
-        if not quality:
-            return url
-        corrente = QUALITY_RE.search(url)
-        voluta = quality.rstrip("p")
-        if not corrente or corrente.group(1) == voluta:
-            return url
-        candidato = QUALITY_RE.sub(f"/{voluta}p.mp4", url)
-        # Qui «non si e' capito» e «non c'e'» portano allo stesso posto, e va bene: in
-        # dubbio si tiene l'indirizzo che il portale ha dato, che e' quello che
-        # funziona di sicuro.
-        return candidato if self._file_esiste(candidato) else url
+        episodio, video = parse_watch_path(watch_path)
+        if not episodio or not video:
+            message = f"Episodio AnimeUnity non valido: {watch_path!r}."
+            raise RuntimeError(message)
+        disponibili = self._renditions(episodio, video)
+        if not disponibili:
+            message = f"Nessuna risoluzione per l'episodio {episodio}."
+            raise RuntimeError(message)
+        voluta = _to_int((quality or "").rstrip("pP"))
+        scelta = voluta if voluta in disponibili else disponibili[0]
+
+        self._cadenza.attendi()
+        response = self._client.get(
+            f"{self.base_url}/episode-videos/{video}/download",
+            params={"quality": scelta},
+            follow_redirects=False,
+        )
+        if response.status_code in (301, 302, 303, 307, 308):
+            destinazione = response.headers.get("location", "")
+            if destinazione:
+                return destinazione
+        response.raise_for_status()
+        return str(response.url)
 
     # ------------------------------------------------------------------ #
     # Binary fetches (posters + episode files)
@@ -471,35 +507,6 @@ def episode_label(episode: "object") -> str:
     if number:
         return number
     return f"id{getattr(episode, 'id', '')}"
-
-
-def build_filename(anime_title: str, episode: "object", download_url: str) -> str:
-    """Build a clean, readable output filename for an episode.
-
-    Example: ``Naruto - Ep 01 [1080p].mp4``. The name is derived from an explicit
-    ``filename``/``file`` query parameter when present (that is where AnimeUnity puts
-    the real name), otherwise from the URL path. A ``[quality]`` tag is only added when
-    the token actually looks like a resolution (e.g. ``1080p``).
-    """
-    parsed = urlparse(download_url)
-
-    # Prefer a real filename carried in the query string; fall back to the path name.
-    query = parse_qs(parsed.query)
-    candidate = ""
-    for key in ("filename", "file", "name"):
-        values = query.get(key)
-        if values and values[0]:
-            candidate = unquote(values[0])
-            break
-    if not candidate:
-        candidate = Path(parsed.path).name  # e.g. "1080p.mp4" or "download"
-
-    ext = Path(candidate).suffix or ".mp4"
-    token = Path(candidate).stem
-    quality_tag = f" [{token}]" if _QUALITY_PATTERN.match(token or "") else ""
-
-    base = f"{sanitize_name(anime_title)} - Ep {episode_label(episode)}{quality_tag}"
-    return sanitize_name(base) + ext
 
 
 def episode_status(

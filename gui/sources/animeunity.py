@@ -15,7 +15,13 @@ Two mappings are worth knowing:
 
 from __future__ import annotations
 
-from .animeunity_client import DEFAULT_BASE_URL, AnimeUnityClient
+from .animeunity_client import (
+    DEFAULT_BASE_URL,
+    LANG_ITA,
+    LANG_JPN,
+    AnimeUnityClient,
+    make_watch_path,
+)
 from .base import AnimeSource
 
 
@@ -42,14 +48,27 @@ QUALITY_OPTIONS: dict[str, str] = {
     "480p": "480p",
 }
 
-_TYPE_MAP = {"1": "TV", "2": "Movie", "3": "OVA", "4": "Special", "5": "ONA"}
-_STATE_MAP = {"0": "In Corso", "1": "Terminato"}
+# I valori sono quelli che il portale stesso dichiara nella pagina dell'archivio, e che
+# rifiuta con un 422 quando sono sbagliati: non sono dedotti.
+_TYPE_MAP = {"1": "tv", "2": "movie", "3": "ova", "4": "special", "5": "ona"}
+_STATE_MAP = {"0": "ongoing", "1": "completed"}
+# Le stagioni il portale le chiama come le chiamiamo noi: qui non si traduce piu' niente,
+# e la tabella resta solo per dire quali sono quelle ammesse.
 _SEASON_MAP = {
-    "spring": "Primavera",
-    "summer": "Estate",
-    "fall": "Autunno",
-    "winter": "Inverno",
+    "spring": "spring",
+    "summer": "summer",
+    "fall": "fall",
+    "winter": "winter",
 }
+
+#: L'ordinamento chiesto dall'app, nel valore che il portale accetta.
+#:
+#: «Rilevanza» e' la stringa vuota di proposito: senza ordinamento l'archivio mette in
+#: ordine di titolo, ma insieme a un termine di ricerca ordina per pertinenza.
+_ORDER_MAP = {"standard": "", "ongoing": "members", "newest": "latest"}
+
+#: Il doppiaggio chiesto dall'app, nella lingua che il portale sa filtrare.
+_DUB_LANG = {"1": LANG_ITA, "0": LANG_JPN}
 # Genere di AnimeSaturn (id) -> nome usato da AnimeUnity. Le voci assenti sono
 # volute: per quei generi il portale non ha un equivalente verificato.
 _GENRE_MAP = {
@@ -66,34 +85,66 @@ _GENRE_MAP = {
 }
 
 
-#: Quanti record consegna l'archivio per richiesta.
-_PAGINA_GREZZA = 30
 
-#: Quanti record grezzi si leggono al massimo per una pagina, quando il doppiaggio si
-#: deve scartare qui.
-#:
-#: L'archivio sa vincolare solo «doppiati»: per «solo sottotitolati» i doppiati arrivano
-#: comunque e vanno scartati dopo, quindi una pagina da 30 ne consegnerebbe meno di 30 --
-#: numero che l'interfaccia legge come «finito». Il pulsante «Carica altri» sparirebbe col
-#: catalogo ancora pieno, e si leggerebbe «questi sono tutti»: dati che sembrano assenti,
-#: il difetto peggiore di tutti, e lo stesso che si e' appena chiuso altrove.
-#:
-#: La finestra ha ampiezza FISSA e si legge intera: cosi' le pagine non si sovrappongono
-#: e non lasciano buchi, e la sorgente non deve ricordare nulla fra una richiesta e
-#: l'altra. Costa tre richieste invece di una, ma solo per «solo sottotitolati».
-#: Resta scoperto un caso -- una finestra dove i doppiati superano i due terzi -- e li'
-#: «Carica altri» sparisce ancora troppo presto.
-_FINESTRA_GREZZA = 90
+
+
+def _lingue(record: dict) -> set[str]:
+    """Le lingue in cui quell'anime esiste, secondo il portale.
+
+    Sono dichiarate in ``variants``, una voce per lingua. E sono piu' di due: oltre a
+    ``ita`` e ``jpn`` c'e' ``chn`` per i donghua, quindi un ragionamento a interruttore
+    («doppiato si'/no») sbaglierebbe su quelli.
+    """
+    return {
+        str(v.get("language") or "")
+        for v in (record.get("variants") or [])
+        if isinstance(v, dict) and v.get("language")
+    }
 
 
 def _doppiato(record: dict) -> bool:
-    """Se un record dell'archivio e' doppiato in italiano.
+    """Se quell'anime esiste doppiato in italiano.
 
     Una regola sola, per il filtro e per la scheda. Scritte separate, basterebbe che una
     leggesse ``1`` e l'altra ``True`` perche' una scheda si dichiari doppiata e il filtro
     «solo sottotitolati» la tenga comunque.
     """
-    return bool(record.get("dub"))
+    return LANG_ITA in _lingue(record)
+
+
+def _locandina(record: dict) -> str:
+    """L'indirizzo della locandina, qualunque forma il portale usi.
+
+    Ne pubblica due: ``images`` con gli originali e ``image_variants`` con i ritagli per
+    larghezza. Si prende l'originale, e le varianti restano il ripiego: una scheda senza
+    immagine si nota, e non c'e' ragione di mostrarne una vuota se un indirizzo c'e'.
+    """
+    immagini = record.get("images")
+    if isinstance(immagini, dict) and immagini.get("poster"):
+        return str(immagini["poster"])
+    varianti = record.get("image_variants")
+    if isinstance(varianti, dict) and isinstance(varianti.get("poster"), dict):
+        per_larghezza = varianti["poster"]
+        for chiave in sorted(per_larghezza, key=lambda k: -int(k) if str(k).isdigit() else 0):
+            if per_larghezza.get(chiave):
+                return str(per_larghezza[chiave])
+    return ""
+
+
+def _video_scelto(episodio: dict) -> object:
+    """La traccia da scaricare per quell'episodio: l'italiana se c'e'.
+
+    L'ordine di ``videos`` **non e' stabile** -- misurato: su alcuni anime il giapponese
+    viene prima del cinese -- quindi si sceglie leggendo la lingua, mai prendendo la
+    prima. Senza italiano si tiene la prima disponibile: meglio l'episodio in lingua
+    originale che nessun episodio.
+    """
+    video = [v for v in (episodio.get("videos") or []) if isinstance(v, dict)]
+    for lingua in (LANG_ITA, LANG_JPN):
+        for v in video:
+            if v.get("language") == lingua and v.get("id"):
+                return v["id"]
+    return video[0].get("id") if video and video[0].get("id") else None
 
 
 def _tradotti(valori: list[str], tabella: dict[str, str]) -> list[str] | None:
@@ -110,31 +161,36 @@ def _record_passa(
     E' la garanzia: l'API accetta un valore solo per campo, quindi con una scelta
     multipla il vincolo non puo' viaggiare nella richiesta. Qui invece vale sempre.
     """
-    # Il doppiaggio: l'archivio sa vincolare solo «doppiati». Con ``dubbed`` a ``0``, a
-    # ``false`` o col campo omesso risponde in modo identico -- misurato contro il sito,
-    # non dedotto: cercando «naruto» tornavano 12 doppiati su 30 in tutti e tre i casi.
-    # Percio' «solo sottotitolati» sembrava attivo e non mordeva, ed e' peggio di un
-    # filtro assente: un elenco vuoto lo noti, dei risultati che sembrano giusti no.
-    #
-    # Il caso ``"1"`` oggi non serve, perche' quello il portale lo rispetta davvero; e'
-    # qui perche' il giorno che smettesse, questo filtro sbaglierebbe chiudendo invece
-    # che aprendo.
-    if dub == "0" and _doppiato(record):
+    # Il doppiaggio, letto dalle lingue che il portale dichiara. Il vincolo viaggia
+    # anche nella richiesta -- ``language=ita`` o ``jpn`` -- ma qui si ricontrolla,
+    # perche' chi chiama puo' aver chiesto piu' valori di quanti ne entrino in una
+    # richiesta sola.
+    lingue = _lingue(record)
+    if dub == "0" and LANG_JPN not in lingue:
         return False
-    if dub == "1" and not _doppiato(record):
+    if dub == "1" and LANG_ITA not in lingue:
         return False
 
     anni = richiesti.get("year") or []
-    if anni and str(record.get("date") or "")[:4] not in {str(a) for a in anni}:
+    if anni and str(record.get("year") or "") not in {str(a) for a in anni}:
         return False
 
     tipi = _tradotti(richiesti.get("type") or [], _TYPE_MAP)
     if tipi and str(record.get("type") or "") not in tipi:
         return False
 
+    # Lo stato sta nelle varianti, non nel campo dell'anime: il portale filtra su quelle,
+    # e un record con ``default_status`` «completato» puo' avere una variante «in corso».
+    # Leggerlo dal campo dell'anime farebbe litigare questo controllo con la richiesta.
     stati = _tradotti(richiesti.get("state") or [], _STATE_MAP)
-    if stati and str(record.get("status") or "") not in stati:
-        return False
+    if stati:
+        suoi = {
+            str(v.get("status") or "")
+            for v in (record.get("variants") or [])
+            if isinstance(v, dict)
+        } or {str(record.get("default_status") or "")}
+        if not suoi.intersection(stati):
+            return False
 
     stagioni = _tradotti(richiesti.get("season") or [], _SEASON_MAP)
     if stagioni and str(record.get("season") or "") not in stagioni:
@@ -172,11 +228,7 @@ class AnimeUnitySource(AnimeSource):
         return dict(QUALITY_OPTIONS)
 
     def available_qualities(self, watch_path: str) -> list[str]:
-        try:
-            episode_id = int(str(watch_path).strip())
-        except (TypeError, ValueError):
-            return []
-        return self.client.available_qualities(episode_id)
+        return self.client.available_qualities(str(watch_path).strip())
 
     def expressible_filters(self) -> dict[str, set[str] | None]:
         """La lingua originale qui non esiste; degli altri, solo i valori tradotti.
@@ -209,10 +261,6 @@ class AnimeUnitySource(AnimeSource):
         dub: str = "",
         filters: dict | None = None,
     ) -> list[dict]:
-        # AnimeUnity pages by offset rather than page number, and browses by "order".
-        offset = max(page - 1, 0) * _PAGINA_GREZZA
-        order = {"ongoing": "Popolarita", "newest": "Ultime Uscite"}.get(sort, False)
-
         richiesti = {k: [str(x) for x in v] for k, v in (filters or {}).items() if v}
         # La lingua originale non esiste fra i dati di questo portale: se e'
         # richiesta, questa ricerca non e' esprimibile qui.
@@ -235,46 +283,39 @@ class AnimeUnitySource(AnimeSource):
                 return ""
             return tabella[valori[0]] if tabella else valori[0]
 
-        def chiedi(scostamento: int) -> list[dict]:
-            return self.client.search(
-                title or None,
-                order=order,
-                offset=scostamento,
-                dubbed=(dub == "1"),
-                anime_type=uno("type", _TYPE_MAP),
-                year=uno("year"),
-                status=uno("state", _STATE_MAP),
-                season=uno("season", _SEASON_MAP),
-            )
-
-        records: list[dict] = []
-        if dub == "0":
-            # Scartando i doppiati qui, una pagina sola ne consegnerebbe meno di 30 e
-            # l'interfaccia la leggerebbe come l'ultima: si legge percio' l'intera
-            # finestra.
-            #
-            # Tutta, sempre -- e non «finche' la pagina non e' piena». Fermarsi prima
-            # lascerebbe i record non letti della finestra in un buco fra questa pagina
-            # e la prossima, che parte dalla finestra successiva: anime che non
-            # comparirebbero da nessuna parte. Un catalogo bucato e' peggio di un
-            # catalogo che sembra finito, ed e' il difetto che si sta chiudendo, non uno
-            # da aprire. L'unica uscita e' l'archivio che finisce.
-            base = max(page - 1, 0) * _FINESTRA_GREZZA
-            for salto in range(0, _FINESTRA_GREZZA, _PAGINA_GREZZA):
-                lotto = chiedi(base + salto)
-                records.extend(r for r in lotto if _record_passa(r, richiesti, dub))
-                if len(lotto) < _PAGINA_GREZZA:
-                    break
-        else:
-            records = [r for r in chiedi(offset) if _record_passa(r, richiesti, dub)]
+        # Una pagina, una richiesta. Prima ne servivano tre: l'archivio sapeva vincolare
+        # «doppiati» ma non «non doppiati», quindi per «solo sottotitolati» si leggeva una
+        # finestra di novanta record e se ne scartavano a mano. Adesso il portale filtra
+        # in entrambe le direzioni e la finestra non ha piu' ragione di esistere.
+        pagina = self.client.search(
+            title or None,
+            sort_by=_ORDER_MAP.get(sort, ""),
+            page=max(page, 1),
+            language=_DUB_LANG.get(dub, ""),
+            anime_type=uno("type", _TYPE_MAP),
+            year=uno("year"),
+            status=uno("state", _STATE_MAP),
+            season=uno("season", _SEASON_MAP),
+        )
+        grezzi = pagina.get("data") or []
+        records = [r for r in grezzi if _record_passa(r, richiesti, dub)]
         return self.tag([self._to_card(r) for r in records])
 
     def suggest(self, query: str) -> list[dict]:
-        """AnimeUnity has no dedicated suggest endpoint: reuse the search itself."""
+        """I primi risultati per un termine, dall'indirizzo che il portale dedica a questo.
+
+        Adesso ce n'e' uno: consegna fino a venti risultati gia' ordinati per pertinenza,
+        e costa una richiesta sola invece di una pagina intera d'archivio.
+
+        Il ``catch`` largo e' per la rete -- un suggerimento che non arriva non deve
+        bloccare chi sta scrivendo -- ma inghiotte anche gli errori di chiamata: quando
+        la firma del client e' cambiata, questo e' rimasto a chiamarla com'era e il menu
+        e' diventato muto senza dirlo. Per questo la prova dal vivo lo esercita.
+        """
         if not query or len(query) < 2:
             return []
         try:
-            records = self.client.search(query, offset=0)
+            records = self.client.suggest(query)
         except Exception:  # noqa: BLE001 - suggestions are a convenience, never fatal
             return []
         # Le stesse chiavi che emette `search`, non altre. Qui `episodes_count` si
@@ -304,38 +345,37 @@ class AnimeUnitySource(AnimeSource):
         The endpoint returns episodes in ranges, so it needs to know how many to ask for;
         when the caller does not say, a generous ceiling covers even very long series.
         """
-        records = self.client.get_episodes(slug, episodes_count or 2000)
-        episodes = [
-            {
-                "number": str(rec.get("number") or ""),
-                # The numeric id is what plays this episode later.
-                "watch_path": str(rec.get("id") or ""),
-            }
-            for rec in records
-            if rec.get("id")
-        ]
+        anime_id = str(slug).split("-", 1)[0]
+        records = self.client.get_episodes(anime_id, episodes_count or 0)
+        episodes = []
+        for rec in records:
+            video = _video_scelto(rec)
+            if not rec.get("id") or not video:
+                continue
+            episodes.append(
+                {
+                    "number": str(rec.get("number") or ""),
+                    # Due numeri, non uno: le risoluzioni si chiedono all'episodio, il
+                    # file al video, e vengono da tabelle diverse.
+                    "watch_path": make_watch_path(rec["id"], video),
+                }
+            )
         return {"episodes": episodes, "plot": "", "genres": []}
 
     def resolve_download_url(self, watch_path: str, quality: str = "") -> str:
-        try:
-            episode_id = int(str(watch_path).strip())
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(
-                f"Episodio AnimeUnity non valido ({watch_path})."
-            ) from exc
-        return self.client.resolve_download_url(episode_id, quality)
+        return self.client.resolve_download_url(str(watch_path).strip(), quality)
 
     def close(self) -> None:
         self.client.close()
 
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _to_card(record: dict) -> dict:
+    def _to_card(record: dict) -> dict:  # noqa: C901 - una mappatura, non una logica
         """Turn an AnimeUnity API record into the card shape the app already renders."""
         title = (
             record.get("title")
             or record.get("title_it")
-            or record.get("title_eng")
+            or record.get("title_ja")
             or record.get("slug")
             or "Sconosciuto"
         )
@@ -346,7 +386,7 @@ class AnimeUnitySource(AnimeSource):
         # lets the merge recognise them as one anime instead of showing it twice.
         aliases = [
             str(v).strip()
-            for v in (record.get("title"), record.get("title_eng"), record.get("title_it"))
+            for v in (record.get("title"), record.get("title_ja"), record.get("title_it"))
             if v and str(v).strip() and str(v) != "None"
         ]
         return {
@@ -354,11 +394,11 @@ class AnimeUnitySource(AnimeSource):
             "slug": f"{anime_id}-{slug}" if anime_id else slug,
             "aliases": aliases,
             "title": str(title).strip(),
-            "poster": record.get("imageurl") or "",
+            "poster": _locandina(record),
             "type": record.get("type") or "",
             "dubbed": _doppiato(record),
-            "episodes_count": int(record.get("episodes_count") or 0),
-            "year": str(record.get("date") or ""),
+            "episodes_count": int(record.get("total_episodes") or 0),
+            "year": str(record.get("year") or ""),
             "score": str(record.get("score") or ""),
             "plot": record.get("plot") or "",
             "genres": [

@@ -29,10 +29,20 @@ PORTAL_DOMAINS_URL = (
     "https://raw.githubusercontent.com/piciolo/animesaturn-apk-/main/domains.json"
 )
 
-# Built-in candidates for AnimeUnity, used if the published list cannot be read.
-# Verified on 2 November 2026: ".to" and ".it" answer and redirect to ".co", so
-# they are real entrances rather than somebody else's domains.
+# I candidati di scorta per AnimeUnity, usati quando l'elenco pubblicato non si legge.
+#
+# Verificati il 13 dicembre 2026: ".cv" e' il sito vero, e ".co", ".to", ".it" e ".cx"
+# rispondono rimandando li' -- sono ingressi veri, non domini di qualcun altro. ".so" non
+# lo e' piu': e' in vendita, e per questo e' uscito dall'elenco.
+#
+# Vale la pena ricordare perche' questo elenco, quel giorno, non c'entrava niente. Il
+# portale sembrava irraggiungibile da ogni indirizzo, e la diagnosi ovvia era un trasloco.
+# Non lo era: AnimeUnity era stato RICOSTRUITO, e il controllo di salute cercava un tag
+# ``csrf-token`` che il sito nuovo non ha. Scartava percio' ogni candidato, compresi
+# quelli che funzionavano benissimo. Un elenco di domini non puo' rimediare a un
+# controllo che dice di no a tutti.
 ANIMEUNITY_FALLBACK_DOMAINS = (
+    "https://animeunity.cv",
     "https://www.animeunity.co",
     "https://www.animeunity.to",
     "https://www.animeunity.it",
